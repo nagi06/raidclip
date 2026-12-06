@@ -11,13 +11,13 @@ from pathlib import Path
 import traceback
 
 from PySide6.QtCore import QPointF, QProcess, QRectF, QSettings, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPen
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QPen, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QGroupBox, QHBoxLayout,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QRadioButton, QSlider, QStyle, QVBoxLayout, QWidget,
+    QRadioButton, QSlider, QSpinBox, QStyle, QVBoxLayout, QWidget,
 )
 
 from raidclip import __version__
@@ -348,6 +348,39 @@ class MainWindow(QMainWindow):
         mode.addStretch(1)
         ol.addLayout(mode)
 
+        # 画面の下端 (タスクバーなど) を隠す
+        hide = QHBoxLayout()
+        self.cb_hide = QCheckBox("画面の下を隠す (タスクバー用)")
+        self.cb_hide.setToolTip(
+            "録画に写り込んだタスクバーなど、画面の下端を消して保存する。\n"
+            "映像を作り直す必要があるので、「高速 (無劣化)」は使えなくなります。")
+        self.sp_hide = QSpinBox()
+        self.sp_hide.setRange(2, 2000)
+        self.sp_hide.setSingleStep(2)
+        self.sp_hide.setSuffix(" px")
+        self.sp_hide.setValue(int(self.settings.value("hide/px", 48)))
+        self.sp_hide.setToolTip(
+            "下から何ピクセル隠すか (元動画の解像度での数値)。\n"
+            "Windows 11 のタスクバーは、表示倍率 100% で 48、125% で 60、150% で 72 です。")
+        self.cb_hide_mode = QComboBox()
+        for name in ft.HIDE_MODES:
+            self.cb_hide_mode.addItem(name)
+        self.cb_hide_mode.setCurrentIndex(
+            max(0, self.cb_hide_mode.findText(str(self.settings.value("hide/mode", "")))))
+        self.cb_hide_mode.setToolTip(
+            "切り落とす: 下端を無くす (映像の縦がその分短くなる)\n"
+            "黒く塗る: 解像度はそのままで、下端を黒く塗りつぶす")
+        self.btn_hide_check = QPushButton("仕上がりを確認…")
+        self.btn_hide_check.setToolTip("今プレビューに出ている場面で、隠した結果を表示する")
+        self.btn_hide_check.clicked.connect(self.check_hide)
+        self.cb_hide.setChecked(self.settings.value("hide/on", "false") == "true")
+        self.cb_hide.toggled.connect(self._on_hide_toggled)
+        for w in (self.cb_hide, self.sp_hide, self.cb_hide_mode, self.btn_hide_check):
+            hide.addWidget(w)
+        hide.addStretch(1)
+        ol.addLayout(hide)
+        self._on_hide_toggled(self.cb_hide.isChecked())
+
         row = QHBoxLayout()
         self.btn_save = QPushButton("切り出して保存…")
         self.btn_save.setMinimumHeight(36)
@@ -590,6 +623,8 @@ class MainWindow(QMainWindow):
                   self.ed_in, self.ed_out, self.slider):
             w.setEnabled(loaded)
         self.btn_frame.setEnabled(loaded and self.ffmpeg is not None)
+        self.btn_hide_check.setEnabled(
+            loaded and self.ffmpeg is not None and self.cb_hide.isChecked())
         self.btn_save.setEnabled(loaded and not busy and self.ffmpeg is not None)
         self.btn_open.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -658,6 +693,76 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
 
+    # ------------------------------------------------------------ 下端を隠す
+    @Slot(bool)
+    def _on_hide_toggled(self, on: bool):
+        """隠す設定は再エンコードが前提なので、無劣化コピーを選べなくする。"""
+        if on and self.rb_copy.isChecked():
+            self.rb_accurate.setChecked(True)
+        self.rb_copy.setEnabled(not on)
+        self.sp_hide.setEnabled(on)
+        self.cb_hide_mode.setEnabled(on)
+        self.btn_hide_check.setEnabled(on and self.src is not None and self.ffmpeg is not None)
+
+    def _hide_mode(self) -> str:
+        return ft.HIDE_MODES[self.cb_hide_mode.currentText()]
+
+    def _hide_filter(self) -> str | None:
+        """現在の設定に対応する ffmpeg フィルタ。隠さないなら None。"""
+        if not self.cb_hide.isChecked():
+            return None
+        px = self.sp_hide.value()
+        height = self.info.height if self.info else 0
+        if height and px > height - 64:
+            raise ValueError(
+                f"隠す高さ {px}px が大きすぎます (この動画の縦は {height}px)。")
+        return ft.bottom_hide_filter(px, self._hide_mode())
+
+    @Slot()
+    def check_hide(self):
+        """今の場面に隠す設定を掛けた 1 フレームを表示する。"""
+        if not self.src or not self.ffmpeg:
+            return
+        try:
+            vf = self._hide_filter()
+        except ValueError as e:
+            QMessageBox.warning(self, "設定を見直してください", str(e))
+            return
+        if not vf:
+            return
+        self.player.pause()
+        tmp = os.path.join(tempfile.gettempdir(), f"raidclip_hide_{os.getpid()}.png")
+        try:
+            ft.extract_frame(self.ffmpeg, self.src, tmp, self.current_sec(), vf=vf)
+            pix = QPixmap(tmp)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "確認用の画像を作れません", str(e))
+            return
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if pix.isNull():
+            QMessageBox.critical(self, "確認用の画像を作れません", "画像を読み込めませんでした。")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(
+            f"仕上がりの確認 (下 {self.sp_hide.value()}px を{self.cb_hide_mode.currentText()})")
+        lay = QVBoxLayout(dlg)
+        avail = self.screen().availableGeometry()
+        shown = pix.scaled(int(avail.width() * 0.8), int(avail.height() * 0.75),
+                           Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        lbl = QLabel()
+        lbl.setPixmap(shown)
+        lay.addWidget(lbl)
+        lay.addWidget(QLabel(
+            "タスクバーがまだ見えている場合は px を増やし、ゲーム画面まで欠けている場合は減らしてください。"))
+        btn = QPushButton("閉じる")
+        btn.clicked.connect(dlg.accept)
+        lay.addWidget(btn, 0, Qt.AlignRight)
+        dlg.exec()
+
     # ------------------------------------------------------------ 書き出し
     @Slot()
     def start_export(self):
@@ -692,19 +797,24 @@ class MainWindow(QMainWindow):
 
     def _build_queue(self, dst: str) -> list[list[str]]:
         a, b = self.in_sec, self.out_sec
-        if self.rb_copy.isChecked():
+        vf = self._hide_filter()
+        self.lbl_status.setText("")
+        # 下端を隠すには映像を作り直す必要があるので、無劣化コピーは使わない
+        if self.rb_copy.isChecked() and not vf:
             return [ft.build_copy_cmd(self.ffmpeg, self.src, dst, a, b)]
-        if self.rb_accurate.isChecked():
-            return [ft.build_accurate_cmd(self.ffmpeg, self.src, dst, a, b)]
+        if self.rb_accurate.isChecked() or self.rb_copy.isChecked():
+            return [ft.build_accurate_cmd(self.ffmpeg, self.src, dst, a, b, vf=vf)]
         target_mb = ft.DISCORD_PRESETS_MB[self.cb_size.currentText()]
         height = self.info.height if self.info else 1080
+        if vf:
+            height = ft.hidden_height(height, self.sp_hide.value(), self._hide_mode())
         self._passlog = os.path.join(tempfile.gettempdir(), f"raidclip_{os.getpid()}")
         plan = ft.plan_fit(target_mb, b - a, height, self._passlog)
         self.lbl_status.setText(
             f"目標 {target_mb}MB: 映像 {plan.video_kbps}kbps / 音声 {plan.audio_kbps}kbps"
             + (f" / {plan.scale_height}p に縮小" if plan.scale_height else "")
         )
-        return ft.build_fit_cmds(self.ffmpeg, self.src, dst, a, b, plan)
+        return ft.build_fit_cmds(self.ffmpeg, self.src, dst, a, b, plan, vf=vf)
 
     def _run_next(self):
         cmd = self.queue[self.pass_index]
@@ -812,6 +922,9 @@ class MainWindow(QMainWindow):
         self.player.stop()
         if self.pinned:
             self.settings.setValue("pinned/geometry", self.saveGeometry())
+        self.settings.setValue("hide/on", "true" if self.cb_hide.isChecked() else "false")
+        self.settings.setValue("hide/px", self.sp_hide.value())
+        self.settings.setValue("hide/mode", self.cb_hide_mode.currentText())
         super().closeEvent(ev)
 
 

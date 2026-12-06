@@ -168,6 +168,35 @@ def parse_time(text: str) -> float:
     return total
 
 
+HIDE_MODES = {
+    "切り落とす": "crop",
+    "黒く塗る": "fill",
+}
+
+
+def bottom_hide_filter(px: int, mode: str = "crop") -> Optional[str]:
+    """画面の下端 px ピクセル (タスクバーなど) を隠す ffmpeg フィルタ。0 以下なら None。
+
+    - crop: 下端を切り落とす。映像の縦がその分短くなる (libx264 用に偶数へ丸める)
+    - fill: 解像度はそのままで、下端を黒く塗りつぶす
+    """
+    px = int(px)
+    if px <= 0:
+        return None
+    if mode == "crop":
+        return f"crop=iw:floor((ih-{px})/2)*2:0:0"
+    if mode == "fill":
+        return f"drawbox=x=0:y=ih-{px}:w=iw:h={px}:color=black:t=fill"
+    raise ValueError(f"不明な隠し方です: {mode}")
+
+
+def hidden_height(src_height: int, px: int, mode: str = "crop") -> int:
+    """下端を隠したあとの映像の縦ピクセル数。"""
+    if px <= 0 or mode != "crop":
+        return src_height
+    return (src_height - int(px)) // 2 * 2
+
+
 def build_copy_cmd(ffmpeg: str, src: str, dst: str, start: float, end: float) -> list[str]:
     """無劣化・高速。キーフレーム単位なので開始位置が数秒前にずれることがある。"""
     return [
@@ -184,15 +213,20 @@ def build_copy_cmd(ffmpeg: str, src: str, dst: str, start: float, end: float) ->
 
 
 def build_accurate_cmd(
-    ffmpeg: str, src: str, dst: str, start: float, end: float, crf: int = 20
+    ffmpeg: str, src: str, dst: str, start: float, end: float, crf: int = 20,
+    vf: Optional[str] = None,
 ) -> list[str]:
-    """フレーム単位で正確。再エンコードするので時間はかかるが画質は十分。"""
+    """フレーム単位で正確。再エンコードするので時間はかかるが画質は十分。
+
+    vf には bottom_hide_filter() の結果など、追加の映像フィルタを渡せる。
+    """
     return [
         ffmpeg, "-hide_banner", "-y",
         "-ss", fmt_time(start),
         "-i", src,
         "-t", fmt_time(end - start),
         "-map", "0:v:0", "-map", "0:a?",
+        *(["-vf", vf] if vf else []),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "160k",
@@ -235,9 +269,13 @@ def plan_fit(target_mb: float, duration: float, src_height: int, passlog: str) -
 
 
 def build_fit_cmds(
-    ffmpeg: str, src: str, dst: str, start: float, end: float, plan: FitPlan
+    ffmpeg: str, src: str, dst: str, start: float, end: float, plan: FitPlan,
+    vf: Optional[str] = None,
 ) -> list[list[str]]:
-    """二パスエンコード。戻り値は [pass1, pass2] のコマンド列。"""
+    """二パスエンコード。戻り値は [pass1, pass2] のコマンド列。
+
+    vf を渡した場合は、そのフィルタを掛けてから (必要なら) 縮小する。
+    """
     common = [
         ffmpeg, "-hide_banner", "-y",
         "-ss", fmt_time(start),
@@ -251,8 +289,11 @@ def build_fit_cmds(
         "-pix_fmt", "yuv420p",
         "-passlogfile", plan.passlog,
     ]
+    filters = [vf] if vf else []
     if plan.scale_height:
-        common += ["-vf", f"scale=-2:{plan.scale_height}"]
+        filters.append(f"scale=-2:{plan.scale_height}")
+    if filters:
+        common += ["-vf", ",".join(filters)]
     null_out = "NUL" if sys.platform.startswith("win") else "/dev/null"
     pass1 = common + [
         "-pass", "1", "-an", "-f", "mp4",
@@ -269,21 +310,31 @@ def build_fit_cmds(
     return [pass1, pass2]
 
 
-def build_frame_cmd(ffmpeg: str, src: str, dst_png: str, t: float, max_width: int = 1920) -> list[str]:
-    """指定時刻のフレームを PNG に書き出す。横幅が max_width を超える場合だけ縮小する。"""
+def build_frame_cmd(
+    ffmpeg: str, src: str, dst_png: str, t: float, max_width: int = 1920,
+    vf: Optional[str] = None,
+) -> list[str]:
+    """指定時刻のフレームを PNG に書き出す。横幅が max_width を超える場合だけ縮小する。
+
+    vf を渡すと、縮小の前にそのフィルタを掛ける (下端を隠した結果の確認用)。
+    """
+    scale = f"scale=min(iw\\,{max_width}):-2"
     return [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-ss", fmt_time(t),
         "-i", src,
         "-frames:v", "1",
-        "-vf", f"scale=min(iw\\,{max_width}):-2",
+        "-vf", f"{vf},{scale}" if vf else scale,
         dst_png,
     ]
 
 
-def extract_frame(ffmpeg: str, src: str, dst_png: str, t: float, max_width: int = 1920) -> None:
+def extract_frame(
+    ffmpeg: str, src: str, dst_png: str, t: float, max_width: int = 1920,
+    vf: Optional[str] = None,
+) -> None:
     subprocess.run(
-        build_frame_cmd(ffmpeg, src, dst_png, t, max_width),
+        build_frame_cmd(ffmpeg, src, dst_png, t, max_width, vf),
         capture_output=True, text=True, encoding="utf-8", errors="replace",
         creationflags=creation_flags(), check=True,
     )

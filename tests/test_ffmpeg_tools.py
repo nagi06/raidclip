@@ -111,3 +111,63 @@ def test_extract_frame(sample, tmp_path):
 def test_frame_cmd_caps_width():
     cmd = ft.build_frame_cmd("ffmpeg", "a.mp4", "b.png", 1.0, max_width=1920)
     assert "scale=min(iw\\,1920):-2" in cmd
+
+
+def test_bottom_hide_filter():
+    assert ft.bottom_hide_filter(0) is None
+    assert ft.bottom_hide_filter(48, "crop") == "crop=iw:floor((ih-48)/2)*2:0:0"
+    assert ft.bottom_hide_filter(48, "fill").startswith("drawbox=x=0:y=ih-48")
+    with pytest.raises(ValueError):
+        ft.bottom_hide_filter(48, "blur")
+    assert ft.hidden_height(1080, 48, "crop") == 1032
+    assert ft.hidden_height(1080, 47, "crop") == 1032  # 偶数に丸める
+    assert ft.hidden_height(1080, 48, "fill") == 1080
+
+
+def _bottom_is_black(path, tmp_path, rows=30):
+    """最終行付近が真っ黒かどうかを、下端だけ切り出した 1 フレームで調べる。"""
+    raw = tmp_path / "bottom.gray"
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", "1", "-i", str(path),
+         "-frames:v", "1", "-vf", f"crop=iw:{rows}:0:ih-{rows},format=gray",
+         "-f", "rawvideo", str(raw)],
+        check=True, capture_output=True,
+    )
+    data = raw.read_bytes()
+    return max(data) < 40
+
+
+def test_accurate_cut_crops_bottom(sample, tmp_path):
+    dst = tmp_path / "crop.mp4"
+    vf = ft.bottom_hide_filter(41, "crop")
+    _run(ft.build_accurate_cmd(FFMPEG, str(sample), str(dst), 1.0, 4.0, vf=vf))
+    info = ft.probe(str(dst))
+    assert (info.width, info.height) == (640, 318)
+    assert info.audio_codec == "aac"
+
+
+def test_accurate_cut_fills_bottom(sample, tmp_path):
+    dst = tmp_path / "fill.mp4"
+    assert not _bottom_is_black(sample, tmp_path)
+    vf = ft.bottom_hide_filter(40, "fill")
+    _run(ft.build_accurate_cmd(FFMPEG, str(sample), str(dst), 1.0, 4.0, vf=vf))
+    info = ft.probe(str(dst))
+    assert (info.width, info.height) == (640, 360)
+    assert _bottom_is_black(dst, tmp_path)
+
+
+def test_fit_cut_with_hide_and_scale(sample, tmp_path):
+    dst = tmp_path / "fit_hide.mp4"
+    plan = ft.plan_fit(0.5, 5.0, 360, str(tmp_path / "log2"))
+    plan.scale_height = 240
+    vf = ft.bottom_hide_filter(40, "crop")
+    cmds = ft.build_fit_cmds(FFMPEG, str(sample), str(dst), 0.0, 5.0, plan, vf=vf)
+    assert "crop=iw:floor((ih-40)/2)*2:0:0,scale=-2:240" in cmds[0]
+    for cmd in cmds:
+        _run(cmd)
+    assert ft.probe(str(dst)).height == 240
+
+
+def test_frame_cmd_with_filter():
+    cmd = ft.build_frame_cmd("ffmpeg", "a.mp4", "b.png", 1.0, vf="crop=iw:100:0:0")
+    assert "crop=iw:100:0:0,scale=min(iw\\,1920):-2" in cmd
